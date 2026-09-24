@@ -20,8 +20,8 @@ Implements the [Model Context Protocol](https://modelcontextprotocol.io) specifi
 | `trash_thread` | Move to Trash (recoverable 30 days) |
 | `label_thread` | Add or remove labels |
 | `list_labels` | List all labels (system + user) |
-| `create_draft` | Create a draft email or reply |
-| `send_email` | Send an email immediately |
+| `create_draft` | Create a draft email or reply, with optional file attachments |
+| `send_email` | Send an email immediately, with optional file attachments |
 | `reauth` | Re-run OAuth flow to refresh credentials |
 | `auth_status` | Report auth health (authenticated, email, expiry, scopes) — preflight before batching |
 
@@ -38,8 +38,8 @@ Implements the [Model Context Protocol](https://modelcontextprotocol.io) specifi
 | Tool | Description |
 |------|-------------|
 | `cal_list_events` | List events in a time range |
-| `cal_create_event` | Create an event (all-day or timed) |
-| `cal_update_event` | Update an existing event |
+| `cal_create_event` | Create an event (all-day or timed), with optional RFC 5545 recurrence lines |
+| `cal_update_event` | Update an existing event, including RFC 5545 recurrence lines |
 | `cal_delete_event` | Delete an event |
 | `cal_list_calendars` | List all accessible calendars |
 

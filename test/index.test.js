@@ -114,6 +114,33 @@ test("buildRawMessage html-only body", () => {
     assert.doesNotMatch(decoded, /multipart\/alternative/);
 });
 
+test("buildRawMessage puts attachments in a multipart/mixed body", () => {
+    const raw = buildRawMessage({
+        to: ["a@example.com"],
+        subject: "Report",
+        body: "See attached.",
+        attachments: [{
+            filename: "report.html",
+            content: Buffer.from("<p>report</p>").toString("base64"),
+            mimeType: "text/html",
+        }],
+    });
+    const decoded = Buffer.from(raw, "base64").toString("utf8");
+    assert.match(decoded, /Content-Type: multipart\/mixed/);
+    assert.match(decoded, /Content-Disposition: attachment; filename="report\.html"/);
+    assert.match(decoded, /Content-Type: text\/html; name="report\.html"/);
+    assert.match(decoded, /PHA\+cmVwb3J0PC9wPg==/);
+});
+
+test("buildRawMessage rejects invalid attachment base64", () => {
+    assert.throws(() => buildRawMessage({
+        to: ["a@example.com"],
+        subject: "Report",
+        body: "See attached.",
+        attachments: [{ filename: "report.txt", content: "not base64!" }],
+    }), /Attachment content must be valid base64/);
+});
+
 test("getHeader is case-insensitive", () => {
     const headers = [{ name: "Subject", value: "Hi" }];
     assert.equal(getHeader(headers, "subject"), "Hi");

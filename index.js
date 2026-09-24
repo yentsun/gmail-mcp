@@ -304,6 +304,18 @@ function encodeHeader(text) {
     return text;
 }
 
+function formatBase64Attachment(content) {
+    const normalized = content.replace(/\s/g, "");
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(normalized)) {
+        throw new Error("Attachment content must be valid base64.");
+    }
+    return normalized.match(/.{1,76}/g)?.join("\r\n") || "";
+}
+
+function sanitizeFilename(filename) {
+    return sanitizeHeader(filename).replace(/["\\]/g, "_");
+}
+
 function buildRawMessage({
     to,
     cc,
@@ -312,13 +324,15 @@ function buildRawMessage({
     body,
     htmlBody,
     inReplyTo,
+    attachments = [],
 }) {
     const safeTo = (to || []).map(sanitizeHeader);
     const safeCc = (cc || []).map(sanitizeHeader);
     const safeBcc = (bcc || []).map(sanitizeHeader);
     const safeReplyTo = inReplyTo ? sanitizeHeader(inReplyTo) : null;
     const safeSubject = encodeHeader(sanitizeHeader(subject || ""));
-    const boundary = `----=_NextPart_${Math.random().toString(36).slice(2)}`;
+    const alternativeBoundary = `----=_NextPart_${Math.random().toString(36).slice(2)}`;
+    const mixedBoundary = `----=_NextPart_${Math.random().toString(36).slice(2)}`;
 
     const headers = [
         "From: me",
@@ -332,43 +346,64 @@ function buildRawMessage({
         "MIME-Version: 1.0",
     ];
 
-    let lines;
+    let bodyLines;
     if (htmlBody && body) {
-        lines = [
-            ...headers,
-            `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        bodyLines = [
+            `Content-Type: multipart/alternative; boundary="${alternativeBoundary}"`,
             "",
-            `--${boundary}`,
+            `--${alternativeBoundary}`,
             "Content-Type: text/plain; charset=UTF-8",
             "Content-Transfer-Encoding: 7bit",
             "",
             body,
             "",
-            `--${boundary}`,
+            `--${alternativeBoundary}`,
             "Content-Type: text/html; charset=UTF-8",
             "Content-Transfer-Encoding: 7bit",
             "",
             htmlBody,
             "",
-            `--${boundary}--`,
+            `--${alternativeBoundary}--`,
         ];
     } else if (htmlBody) {
-        lines = [
-            ...headers,
+        bodyLines = [
             "Content-Type: text/html; charset=UTF-8",
             "Content-Transfer-Encoding: 7bit",
             "",
             htmlBody,
         ];
     } else {
-        lines = [
-            ...headers,
+        bodyLines = [
             "Content-Type: text/plain; charset=UTF-8",
             "Content-Transfer-Encoding: 7bit",
             "",
             body || "",
         ];
     }
+
+    const lines = attachments.length
+        ? [
+            ...headers,
+            `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+            "",
+            `--${mixedBoundary}`,
+            ...bodyLines,
+            "",
+            ...attachments.flatMap(({ filename, content, mimeType = "application/octet-stream" }) => {
+                const safeFilename = sanitizeFilename(filename);
+                return [
+                    `--${mixedBoundary}`,
+                    `Content-Type: ${mimeType}; name="${safeFilename}"`,
+                    "Content-Transfer-Encoding: base64",
+                    `Content-Disposition: attachment; filename="${safeFilename}"`,
+                    "",
+                    formatBase64Attachment(content),
+                    "",
+                ];
+            }),
+            `--${mixedBoundary}--`,
+        ]
+        : [...headers, ...bodyLines];
 
     return Buffer.from(lines.join("\r\n"))
         .toString("base64")
@@ -484,6 +519,11 @@ const DraftSchema = z.object({
     bcc: z.array(z.string()).optional(),
     threadId: z.string().optional(),
     inReplyTo: z.string().optional(),
+    attachments: z.array(z.object({
+        filename: z.string().min(1),
+        content: z.string().describe("Base64-encoded attachment content"),
+        mimeType: z.string().regex(/^[!#$&^_.+\-A-Za-z0-9]+\/[!#$&^_.+\-A-Za-z0-9]+$/).optional().default("application/octet-stream"),
+    })).optional().describe("Files to attach to the email"),
 });
 
 
@@ -521,6 +561,10 @@ const CalCreateEventSchema = z.object({
     end: z.string().describe("ISO date or datetime"),
     description: z.string().optional(),
     timeZone: z.string().optional().describe("IANA timezone e.g. 'Asia/Ho_Chi_Minh'"),
+    location: z.string().optional().describe("Event location, address, or Google Maps URL"),
+    recurrence: z.array(z.string()).optional().describe(
+        "RFC 5545 recurrence lines, e.g. ['RRULE:FREQ=WEEKLY;BYDAY=FR']; supports EXDATE and RDATE. Required recurring events must include timeZone."
+    ),
 });
 
 const CalUpdateEventSchema = z.object({
@@ -531,6 +575,10 @@ const CalUpdateEventSchema = z.object({
     end: z.string().optional(),
     description: z.string().optional(),
     timeZone: z.string().optional(),
+    location: z.string().optional().describe("Event location, address, or Google Maps URL"),
+    recurrence: z.array(z.string()).optional().describe(
+        "RFC 5545 recurrence lines, e.g. ['RRULE:FREQ=WEEKLY;BYDAY=FR']; supports EXDATE and RDATE. Empty the array to remove recurrence."
+    ),
 });
 
 const CalDeleteEventSchema = z.object({
@@ -628,12 +676,12 @@ const TOOLS = [
     },
     {
         name: "create_draft",
-        description: "Create a draft email or reply.",
+        description: "Create a draft email or reply, with optional file attachments.",
         inputSchema: zodToJsonSchema(DraftSchema),
     },
     {
         name: "send_email",
-        description: "Send an email immediately.",
+        description: "Send an email immediately, with optional file attachments.",
         inputSchema: zodToJsonSchema(DraftSchema),
     },
     {
@@ -670,12 +718,12 @@ const TOOLS = [
     },
     {
         name: "cal_create_event",
-        description: "Create a Google Calendar event. Pass YYYY-MM-DD for all-day events or YYYY-MM-DDThh:mm:ss for timed events.",
+        description: "Create a Google Calendar event. Pass YYYY-MM-DD for all-day events or YYYY-MM-DDThh:mm:ss for timed events. Recurrence accepts RFC 5545 lines and requires timeZone.",
         inputSchema: zodToJsonSchema(CalCreateEventSchema),
     },
     {
         name: "cal_update_event",
-        description: "Update an existing Google Calendar event.",
+        description: "Update an existing Google Calendar event. Recurrence accepts RFC 5545 lines; recurring events require a timeZone.",
         inputSchema: zodToJsonSchema(CalUpdateEventSchema),
     },
     {
@@ -1055,16 +1103,21 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
             }
             case "cal_create_event": {
                 const a = CalCreateEventSchema.parse(args);
+                if (a.recurrence?.length && !a.timeZone) {
+                    throw new Error("Recurring events require a timeZone (for example, 'Asia/Ho_Chi_Minh').");
+                }
                 const toField = (s) => s.includes("T")
                     ? { dateTime: s, timeZone: a.timeZone }
-                    : { date: s };
+                    : { date: s, ...(a.timeZone && { timeZone: a.timeZone }) };
                 const resp = await calendar.events.insert({
                     calendarId: a.calendarId,
                     requestBody: {
                         summary: a.summary,
                         description: a.description,
+                        location: a.location,
                         start: toField(a.start),
                         end: toField(a.end),
+                        ...(a.recurrence !== undefined && { recurrence: a.recurrence }),
                     },
                 });
                 return {
@@ -1078,13 +1131,24 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                 const a = CalUpdateEventSchema.parse(args);
                 const cur = await calendar.events.get({ calendarId: a.calendarId, eventId: a.eventId });
                 const ev = cur.data;
+                const recurrenceTimeZone = a.timeZone || ev.start?.timeZone;
+                if (a.recurrence?.length && !recurrenceTimeZone) {
+                    throw new Error("Recurring events require a timeZone (pass timeZone or update an event whose start has one).");
+                }
+                const timeZone = a.recurrence?.length ? recurrenceTimeZone : a.timeZone;
                 const toField = (s) => s.includes("T")
-                    ? { dateTime: s, timeZone: a.timeZone }
-                    : { date: s };
+                    ? { dateTime: s, timeZone }
+                    : { date: s, ...(timeZone && { timeZone }) };
                 if (a.summary !== undefined) ev.summary = a.summary;
                 if (a.description !== undefined) ev.description = a.description;
+                if (a.location !== undefined) ev.location = a.location;
                 if (a.start !== undefined) ev.start = toField(a.start);
                 if (a.end !== undefined) ev.end = toField(a.end);
+                if (a.recurrence !== undefined) ev.recurrence = a.recurrence;
+                if (a.recurrence?.length) {
+                    ev.start = { ...ev.start, timeZone: recurrenceTimeZone };
+                    ev.end = { ...ev.end, timeZone: recurrenceTimeZone };
+                }
                 const resp = await calendar.events.update({
                     calendarId: a.calendarId,
                     eventId: a.eventId,

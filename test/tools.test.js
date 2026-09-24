@@ -207,6 +207,7 @@ test("cal_create_event uses date for all-day and dateTime for timed", async () =
         summary: "All day",
         start: "2026-08-18",
         end: "2026-08-19",
+        location: "Main office",
     });
     await exec("cal_create_event", {
         summary: "Timed",
@@ -214,10 +215,50 @@ test("cal_create_event uses date for all-day and dateTime for timed", async () =
         end: "2026-08-18T10:00:00",
     });
     assert.deepEqual(captured[0].start, { date: "2026-08-18" });
+    assert.equal(captured[0].location, "Main office");
     assert.deepEqual(captured[1].start, {
         dateTime: "2026-08-18T09:00:00",
         timeZone: undefined,
     });
+});
+
+test("cal_create_event forwards recurrence rules and requires a time zone", async () => {
+    let requestBody;
+    const d = deps({
+        calendar: {
+            events: {
+                list: async () => ({}),
+                insert: async (opts) => {
+                    requestBody = opts.requestBody;
+                    return { data: { id: "e1", htmlLink: "http://x" } };
+                },
+                get: async () => ({}),
+                update: async () => ({}),
+                delete: async () => ({}),
+            },
+            calendarList: { list: async () => ({}) },
+        },
+    });
+    const exec = createExecuteToolCall(d);
+    const recurrence = ["RRULE:FREQ=WEEKLY;BYDAY=FR", "EXDATE:20261225T090000"];
+    await exec("cal_create_event", {
+        summary: "Weekly standup",
+        start: "2026-08-21T09:00:00",
+        end: "2026-08-21T09:30:00",
+        timeZone: "Asia/Ho_Chi_Minh",
+        recurrence,
+    });
+    assert.deepEqual(requestBody.recurrence, recurrence);
+    assert.equal(requestBody.start.timeZone, "Asia/Ho_Chi_Minh");
+    await assert.rejects(
+        () => exec("cal_create_event", {
+            summary: "Missing timezone",
+            start: "2026-08-21T09:00:00",
+            end: "2026-08-21T09:30:00",
+            recurrence,
+        }),
+        /Recurring events require a timeZone/
+    );
 });
 
 test("drive_search filters out trashed files", async () => {
@@ -455,17 +496,31 @@ test("get_thread extracts content and headers", async () => {
 test("send_email builds a raw message", async () => {
     const { mock, captured } = gmailMock();
     const exec = createExecuteToolCall(deps({ gmail: mock }));
-    await exec("send_email", { to: ["a@b.com"], subject: "Hi", body: "body" });
+    await exec("send_email", {
+        to: ["a@b.com"],
+        subject: "Hi",
+        body: "body",
+        attachments: [{ filename: "note.txt", content: "bm90ZQ==", mimeType: "text/plain" }],
+    });
     assert.ok(captured.send[0].requestBody.raw);
     const decoded = Buffer.from(captured.send[0].requestBody.raw, "base64").toString("utf8");
     assert.match(decoded, /Subject: Hi/);
+    assert.match(decoded, /filename="note\.txt"/);
 });
 
 test("create_draft calls drafts.create", async () => {
     const { mock, captured } = gmailMock();
     const exec = createExecuteToolCall(deps({ gmail: mock }));
-    await exec("create_draft", { to: ["a@b.com"], subject: "Hi", body: "body" });
+    await exec("create_draft", {
+        to: ["a@b.com"],
+        subject: "Hi",
+        body: "body",
+        attachments: [{ filename: "note.txt", content: "bm90ZQ==" }],
+    });
     assert.ok(captured.drafts[0].requestBody.message.raw);
+    const decoded = Buffer.from(captured.drafts[0].requestBody.message.raw, "base64").toString("utf8");
+    assert.match(decoded, /filename="note\.txt"/);
+    assert.match(decoded, /Content-Type: application\/octet-stream; name="note\.txt"/);
 });
 
 test("drive_get_file returns file metadata", async () => {
@@ -525,8 +580,9 @@ test("cal_update_event merges fields onto existing event", async () => {
         },
     });
     const exec = createExecuteToolCall(d);
-    const result = await exec("cal_update_event", { eventId: "e1", summary: "new" });
+    const result = await exec("cal_update_event", { eventId: "e1", summary: "new", location: "" });
     assert.equal(updated.summary, "new");
+    assert.equal(updated.location, "");
     assert.deepEqual(updated.start, { date: "2026-08-18" });
     const parsed = JSON.parse(text(result));
     assert.equal(parsed.id, "e1");
@@ -557,6 +613,75 @@ test("cal_update_event converts timed start to dateTime field", async () => {
     });
     assert.deepEqual(updated.start, {
         dateTime: "2026-08-18T09:00:00",
+        timeZone: "Asia/Ho_Chi_Minh",
+    });
+});
+
+test("cal_update_event forwards recurrence and applies its time zone", async () => {
+    let updated;
+    const d = deps({
+        calendar: {
+            events: {
+                list: async () => ({}),
+                insert: async () => ({}),
+                get: async () => ({
+                    data: {
+                        id: "e1",
+                        start: { date: "2026-08-21" },
+                        end: { date: "2026-08-22" },
+                    },
+                }),
+                update: async (opts) => {
+                    updated = opts.requestBody;
+                    return { data: { id: "e1" } };
+                },
+                delete: async () => ({}),
+            },
+            calendarList: { list: async () => ({}) },
+        },
+    });
+    const exec = createExecuteToolCall(d);
+    await exec("cal_update_event", {
+        eventId: "e1",
+        timeZone: "Asia/Ho_Chi_Minh",
+        recurrence: ["RRULE:FREQ=MONTHLY;BYMONTHDAY=1"],
+    });
+    assert.deepEqual(updated.recurrence, ["RRULE:FREQ=MONTHLY;BYMONTHDAY=1"]);
+    assert.equal(updated.start.timeZone, "Asia/Ho_Chi_Minh");
+    assert.equal(updated.end.timeZone, "Asia/Ho_Chi_Minh");
+});
+
+test("cal_update_event retains an existing time zone for recurrence", async () => {
+    let updated;
+    const d = deps({
+        calendar: {
+            events: {
+                list: async () => ({}),
+                insert: async () => ({}),
+                get: async () => ({
+                    data: {
+                        id: "e1",
+                        start: { dateTime: "2026-08-21T09:00:00", timeZone: "Asia/Ho_Chi_Minh" },
+                        end: { dateTime: "2026-08-21T09:30:00", timeZone: "Asia/Ho_Chi_Minh" },
+                    },
+                }),
+                update: async (opts) => {
+                    updated = opts.requestBody;
+                    return { data: { id: "e1" } };
+                },
+                delete: async () => ({}),
+            },
+            calendarList: { list: async () => ({}) },
+        },
+    });
+    const exec = createExecuteToolCall(d);
+    await exec("cal_update_event", {
+        eventId: "e1",
+        start: "2026-08-28T09:00:00",
+        recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR"],
+    });
+    assert.deepEqual(updated.start, {
+        dateTime: "2026-08-28T09:00:00",
         timeZone: "Asia/Ho_Chi_Minh",
     });
 });
