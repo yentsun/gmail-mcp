@@ -467,6 +467,70 @@ function normalizeDue(s) {
     return /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00.000Z` : s;
 }
 
+const HexThreadId = /^[0-9a-f]{16,}$/i;
+const WebThreadToken = /^[A-Za-z0-9_-]{16,}$/;
+
+const WebIdHelp =
+    "Gmail web ids (FMfcgz…) are opaque per-account tokens and cannot be converted to Gmail API ids: " +
+    "use search_threads with a subject/sender query (or an rfc822msgid: query), or resolve_thread with a hint.";
+
+// Pulls the thread reference out of a mail.google.com permalink fragment, e.g.
+// https://mail.google.com/mail/u/0/#inbox/FMfcgz… -> "FMfcgz…". Returns null
+// for anything that is not such a link.
+function permalinkThreadToken(value) {
+    let url;
+    try {
+        url = new URL(value);
+    } catch {
+        return null;
+    }
+    const isGmailLink =
+        url.hostname === "mail.google.com" ||
+        (url.hostname === "www.google.com" && url.pathname.startsWith("/mail"));
+    if (!isGmailLink) return null;
+    const segments = url.hash.split("/").filter(Boolean);
+    if (segments.length < 2) {
+        throw new Error(
+            "Gmail link contains no thread reference (expected …/<folder>/<thread-id> after the #)."
+        );
+    }
+    return decodeURIComponentSafe(segments[segments.length - 1]);
+}
+
+function decodeURIComponentSafe(raw) {
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        return raw;
+    }
+}
+
+// Returns the candidate thread token and whether it came from a permalink.
+function threadTokenFrom(value) {
+    const token = permalinkThreadToken(value);
+    return token === null
+        ? { token: value, fromPermalink: false }
+        : { token, fromPermalink: true };
+}
+
+// Normalizes any value taken as a thread id: hex API ids (possibly inside a
+// Gmail permalink) pass through; opaque web ids fail with actionable guidance
+// instead of the API's "Invalid id value"; anything else is left untouched.
+function resolveThreadRef(value) {
+    const { token, fromPermalink } = threadTokenFrom(value);
+    if (HexThreadId.test(token)) return token;
+    // At this point a 16+ char base64url token is necessarily not a hex id.
+    const opaque = WebThreadToken.test(token);
+    if (fromPermalink || opaque) {
+        throw new Error(`"${token}" is not a Gmail API thread id (16 hex digits). ${WebIdHelp}`);
+    }
+    return value;
+}
+
+function quoteGmailPhrase(s) {
+    return `"${s.replace(/["\n\r]/g, " ").trim()}"`;
+}
+
 
 const SearchThreadsSchema = z.object({
     query: z
@@ -489,17 +553,51 @@ const SearchThreadsSchema = z.object({
 });
 
 const GetThreadSchema = z.object({
-    threadId: z.string(),
+    threadId: z
+        .string()
+        .describe(
+            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
+        ),
     format: z
         .enum(["full", "metadata", "minimal"])
         .optional()
         .default("full"),
 });
 
-const ThreadIdSchema = z.object({ threadId: z.string() });
+const ThreadIdSchema = z.object({
+    threadId: z
+        .string()
+        .describe(
+            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
+        ),
+});
+
+const ResolveThreadSchema = z.object({
+    url: z
+        .string()
+        .describe(
+            "Gmail web link (…#inbox/FMfcgz…) or bare web id to resolve. A hex API id, in or out of a link, is returned as-is."
+        ),
+    subject: z.string().optional().describe("Subject text the thread should contain"),
+    from: z.string().optional().describe("Sender email address to search for"),
+    after: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional()
+        .describe("Only threads with messages on or after this date (YYYY-MM-DD)"),
+    before: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional()
+        .describe("Only threads with messages on or before this date (YYYY-MM-DD)"),
+});
 
 const LabelThreadSchema = z.object({
-    threadId: z.string(),
+    threadId: z
+        .string()
+        .describe(
+            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
+        ),
     addLabelIds: z.array(z.string()).optional(),
     removeLabelIds: z.array(z.string()).optional(),
 });
@@ -517,7 +615,12 @@ const DraftSchema = z.object({
     htmlBody: z.string().optional(),
     cc: z.array(z.string()).optional(),
     bcc: z.array(z.string()).optional(),
-    threadId: z.string().optional(),
+    threadId: z
+        .string()
+        .optional()
+        .describe(
+            "Thread to reply into (Gmail API id or permalink whose fragment holds one)."
+        ),
     inReplyTo: z.string().optional(),
     attachments: z.array(z.object({
         filename: z.string().min(1),
@@ -640,8 +743,15 @@ const TOOLS = [
     },
     {
         name: "get_thread",
-        description: "Fetch a thread by ID with all messages and full bodies.",
+        description:
+            "Fetch a thread by ID with all messages and full bodies. Accepts a mail.google.com permalink whose fragment holds the API id.",
         inputSchema: zodToJsonSchema(GetThreadSchema),
+    },
+    {
+        name: "resolve_thread",
+        description:
+            "Resolve a Gmail web link or FMfcgz… web id to a Gmail API thread id using hints (subject, from, after/before). Returns hex ids unchanged; refuses to guess when more than one thread matches.",
+        inputSchema: zodToJsonSchema(ResolveThreadSchema),
     },
     {
         name: "mark_read",
@@ -833,7 +943,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                     const a = GetThreadSchema.parse(args);
                     const resp = await gmail.users.threads.get({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                         format: a.format,
                     });
                     const messages = (resp.data.messages || []).map((m) => {
@@ -863,11 +973,83 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                         ],
                     };
                 }
+                case "resolve_thread": {
+                    const a = ResolveThreadSchema.parse(args);
+                    const { token } = threadTokenFrom(a.url);
+                    if (HexThreadId.test(token)) {
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: JSON.stringify({ threadId: token }, null, 2),
+                                },
+                            ],
+                        };
+                    }
+                    const hints = [];
+                    if (a.subject) hints.push(`subject:${quoteGmailPhrase(a.subject)}`);
+                    if (a.from) hints.push(`from:${quoteGmailPhrase(a.from)}`);
+                    if (a.after) hints.push(`after:${a.after}`);
+                    if (a.before) hints.push(`before:${a.before}`);
+                    if (hints.length === 0) {
+                        throw new Error(
+                            "Gmail web ids are opaque, so at least one hint (subject, from, after, before) is required to find the thread."
+                        );
+                    }
+                    const query = hints.join(" ");
+                    const resp = await gmail.users.threads.list({
+                        userId: "me",
+                        q: query,
+                        maxResults: 2,
+                    });
+                    const found = resp.data.threads || [];
+                    if (found.length === 0) {
+                        throw new Error(
+                            `No threads match "${query}". Broaden the hint (drop dates, fewer subject words).`
+                        );
+                    }
+                    if (found.length > 1) {
+                        const candidates = await Promise.all(
+                            found.map(async (t) => {
+                                const detail = await gmail.users.threads.get({
+                                    userId: "me",
+                                    id: t.id,
+                                    format: "metadata",
+                                    metadataHeaders: ["Subject", "From", "Date"],
+                                });
+                                const msgs = detail.data.messages || [];
+                                const headers =
+                                    msgs[msgs.length - 1]?.payload?.headers || [];
+                                return {
+                                    id: t.id,
+                                    subject: getHeader(headers, "Subject"),
+                                    from: getHeader(headers, "From"),
+                                    date: getHeader(headers, "Date"),
+                                };
+                            })
+                        );
+                        throw new Error(
+                            `More than one thread matches "${query}" — refusing to guess. Narrow the hint. Matching threads so far: ${JSON.stringify(candidates)}`
+                        );
+                    }
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: JSON.stringify(
+                                    { threadId: found[0].id, query },
+                                    null,
+                                    2
+                                ),
+                            },
+                        ],
+                    };
+                }
                 case "mark_read": {
                     const a = ThreadIdSchema.parse(args);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                         requestBody: { removeLabelIds: ["UNREAD"] },
                     });
                     return {
@@ -883,7 +1065,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                     const a = ThreadIdSchema.parse(args);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                         requestBody: { addLabelIds: ["UNREAD"] },
                     });
                     return {
@@ -899,7 +1081,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                     const a = ThreadIdSchema.parse(args);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                         requestBody: { removeLabelIds: ["INBOX"] },
                     });
                     return {
@@ -915,7 +1097,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                     const a = ThreadIdSchema.parse(args);
                     await gmail.users.threads.trash({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                     });
                     return {
                         content: [
@@ -930,7 +1112,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                     const a = LabelThreadSchema.parse(args);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: a.threadId,
+                        id: resolveThreadRef(a.threadId),
                         requestBody: {
                             addLabelIds: a.addLabelIds,
                             removeLabelIds: a.removeLabelIds,
@@ -971,7 +1153,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                         requestBody: {
                             message: {
                                 raw,
-                                ...(a.threadId && { threadId: a.threadId }),
+                                ...(a.threadId && { threadId: resolveThreadRef(a.threadId) }),
                             },
                         },
                     });
@@ -991,7 +1173,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                         userId: "me",
                         requestBody: {
                             raw,
-                            ...(a.threadId && { threadId: a.threadId }),
+                            ...(a.threadId && { threadId: resolveThreadRef(a.threadId) }),
                         },
                     });
                     return {
@@ -1318,7 +1500,7 @@ async function main() {
         {
             capabilities: { tools: {} },
             instructions:
-                "MCP server for Gmail, Google Drive, Google Calendar, and Google Tasks. Read/write email with search_threads, get_thread, create_draft, send_email; manage Drive files with drive_search/drive_get_file/drive_download; manage events with cal_*; manage to-dos with task_*.",
+                "MCP server for Gmail, Google Drive, Google Calendar, and Google Tasks. Read/write email with search_threads, get_thread, resolve_thread, create_draft, send_email; manage Drive files with drive_search/drive_get_file/drive_download; manage events with cal_*; manage to-dos with task_*.",
         }
     );
 
@@ -1382,6 +1564,8 @@ export {
     sanitizeHeader,
     encodeHeader,
     normalizeDue,
+    threadTokenFrom,
+    resolveThreadRef,
     isAuthError,
     authenticate,
     singleFlightAuthenticate,
@@ -1392,6 +1576,7 @@ export {
     SearchThreadsSchema,
     GetThreadSchema,
     ThreadIdSchema,
+    ResolveThreadSchema,
     LabelThreadSchema,
     ListLabelsSchema,
     ReauthSchema,
