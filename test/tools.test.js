@@ -820,6 +820,7 @@ test("resolveThreadRef passes hex ids, hex permalinks, and unrelated values", ()
     assert.equal(resolveThreadRef("1a2719cf865a2e57"), "1a2719cf865a2e57");
     assert.equal(resolveThreadRef(HEX_LINK), "1a2719cf865a2e57");
     assert.equal(resolveThreadRef("https://mail.google.com/mail/u/1/#all/1a2719cf865a2e57"), "1a2719cf865a2e57");
+    assert.equal(resolveThreadRef("https://www.google.com/mail/u/0/#inbox/1a2719cf865a2e57"), "1a2719cf865a2e57");
     assert.equal(resolveThreadRef("t"), "t");
     assert.equal(resolveThreadRef("12345"), "12345");
 });
@@ -862,6 +863,14 @@ test("mark_read fails actionably on an FMfcgz permalink", async () => {
     await assert.rejects(() => exec("mark_read", { threadId: SYNC_LINK }), /search_threads|resolve_thread/);
 });
 
+test("mark_read echoes the resolved hex id for a permalink", async () => {
+    const { mock, captured } = gmailMock();
+    const exec = createExecuteToolCall(deps({ gmail: mock }));
+    const result = await exec("mark_read", { threadId: HEX_LINK });
+    assert.equal(captured.modify[0].id, "1a2719cf865a2e57");
+    assert.equal(text(result), "Thread 1a2719cf865a2e57 marked as read.");
+});
+
 test("resolve_thread returns hex ids without searching", async () => {
     const { mock } = gmailMock({
         users: {
@@ -897,8 +906,12 @@ test("resolve_thread finds the unique thread from hints", async () => {
         subject: "Invoice march",
         from: "acme@x.com",
         after: "2026-03-01",
+        before: "2026-03-31",
     });
-    assert.equal(capturedQuery, 'subject:"Invoice march" from:"acme@x.com" after:2026-03-01');
+    assert.equal(
+        capturedQuery,
+        'subject:"Invoice march" from:"acme@x.com" after:2026-03-01 before:2026-03-31'
+    );
     assert.deepEqual(JSON.parse(text(result)), {
         threadId: "1a2719cf865a2e57",
         query: capturedQuery,
@@ -937,5 +950,9 @@ test("resolve_thread reports no match and missing hints", async () => {
     const exec = createExecuteToolCall(deps({ gmail: mock }));
     await assert.rejects(() => exec("resolve_thread", { url: SYNC_LINK, subject: "Nope" }), /No threads match/);
     await assert.rejects(() => exec("resolve_thread", { url: SYNC_LINK }), /at least one hint/);
+    await assert.rejects(
+        () => exec("resolve_thread", { url: SYNC_LINK, subject: "   ", from: " " }),
+        /at least one hint/
+    );
 });
 

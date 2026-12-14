@@ -527,6 +527,9 @@ function resolveThreadRef(value) {
     return value;
 }
 
+const ThreadIdDoc =
+    "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread.";
+
 function quoteGmailPhrase(s) {
     return `"${s.replace(/["\n\r]/g, " ").trim()}"`;
 }
@@ -555,9 +558,7 @@ const SearchThreadsSchema = z.object({
 const GetThreadSchema = z.object({
     threadId: z
         .string()
-        .describe(
-            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
-        ),
+        .describe(ThreadIdDoc),
     format: z
         .enum(["full", "metadata", "minimal"])
         .optional()
@@ -567,9 +568,7 @@ const GetThreadSchema = z.object({
 const ThreadIdSchema = z.object({
     threadId: z
         .string()
-        .describe(
-            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
-        ),
+        .describe(ThreadIdDoc),
 });
 
 const ResolveThreadSchema = z.object({
@@ -589,15 +588,13 @@ const ResolveThreadSchema = z.object({
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional()
-        .describe("Only threads with messages on or before this date (YYYY-MM-DD)"),
+        .describe("Only threads with messages strictly before this date — Gmail's before: is exclusive (YYYY-MM-DD)"),
 });
 
 const LabelThreadSchema = z.object({
     threadId: z
         .string()
-        .describe(
-            "Gmail API thread id (16 hex digits), or a mail.google.com permalink whose fragment holds one. FMfcgz… web ids are rejected — use search_threads or resolve_thread."
-        ),
+        .describe(ThreadIdDoc),
     addLabelIds: z.array(z.string()).optional(),
     removeLabelIds: z.array(z.string()).optional(),
 });
@@ -987,8 +984,8 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                         };
                     }
                     const hints = [];
-                    if (a.subject) hints.push(`subject:${quoteGmailPhrase(a.subject)}`);
-                    if (a.from) hints.push(`from:${quoteGmailPhrase(a.from)}`);
+                    if (a.subject?.trim()) hints.push(`subject:${quoteGmailPhrase(a.subject)}`);
+                    if (a.from?.trim()) hints.push(`from:${quoteGmailPhrase(a.from)}`);
                     if (a.after) hints.push(`after:${a.after}`);
                     if (a.before) hints.push(`before:${a.before}`);
                     if (hints.length === 0) {
@@ -1047,72 +1044,77 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                 }
                 case "mark_read": {
                     const a = ThreadIdSchema.parse(args);
+                    const threadId = resolveThreadRef(a.threadId);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: resolveThreadRef(a.threadId),
+                        id: threadId,
                         requestBody: { removeLabelIds: ["UNREAD"] },
                     });
                     return {
                         content: [
                             {
                                 type: "text",
-                                text: `Thread ${a.threadId} marked as read.`,
+                                text: `Thread ${threadId} marked as read.`,
                             },
                         ],
                     };
                 }
                 case "mark_unread": {
                     const a = ThreadIdSchema.parse(args);
+                    const threadId = resolveThreadRef(a.threadId);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: resolveThreadRef(a.threadId),
+                        id: threadId,
                         requestBody: { addLabelIds: ["UNREAD"] },
                     });
                     return {
                         content: [
                             {
                                 type: "text",
-                                text: `Thread ${a.threadId} marked as unread.`,
+                                text: `Thread ${threadId} marked as unread.`,
                             },
                         ],
                     };
                 }
                 case "archive_thread": {
                     const a = ThreadIdSchema.parse(args);
+                    const threadId = resolveThreadRef(a.threadId);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: resolveThreadRef(a.threadId),
+                        id: threadId,
                         requestBody: { removeLabelIds: ["INBOX"] },
                     });
                     return {
                         content: [
                             {
                                 type: "text",
-                                text: `Thread ${a.threadId} archived.`,
+                                text: `Thread ${threadId} archived.`,
                             },
                         ],
                     };
                 }
                 case "trash_thread": {
                     const a = ThreadIdSchema.parse(args);
+                    const threadId = resolveThreadRef(a.threadId);
                     await gmail.users.threads.trash({
                         userId: "me",
-                        id: resolveThreadRef(a.threadId),
+                        id: threadId,
                     });
                     return {
                         content: [
                             {
                                 type: "text",
-                                text: `Thread ${a.threadId} moved to Trash.`,
+                                text: `Thread ${threadId} moved to Trash.`,
                             },
                         ],
                     };
                 }
                 case "label_thread": {
                     const a = LabelThreadSchema.parse(args);
+                    const threadId = resolveThreadRef(a.threadId);
                     await gmail.users.threads.modify({
                         userId: "me",
-                        id: resolveThreadRef(a.threadId),
+                        id: threadId,
                         requestBody: {
                             addLabelIds: a.addLabelIds,
                             removeLabelIds: a.removeLabelIds,
@@ -1122,7 +1124,7 @@ function createExecuteToolCall({ gmail, drive, calendar, tasks, authenticate, ge
                         content: [
                             {
                                 type: "text",
-                                text: `Labels updated on thread ${a.threadId}.`,
+                                text: `Labels updated on thread ${threadId}.`,
                             },
                         ],
                     };
