@@ -13,7 +13,8 @@ Implements the [Model Context Protocol](https://modelcontextprotocol.io) specifi
 | Tool | Description |
 |------|-------------|
 | `search_threads` | Search inbox with Gmail query syntax |
-| `get_thread` | Fetch a thread by ID with full message bodies |
+| `get_thread` | Fetch a thread by ID or Gmail web link with full message bodies |
+| `resolve_thread` | Resolve a Gmail web link (FMfcgz…) to a thread id using hints, refusing ambiguous guesses |
 | `mark_read` | Remove UNREAD label |
 | `mark_unread` | Add UNREAD label |
 | `archive_thread` | Remove INBOX label |
@@ -24,6 +25,8 @@ Implements the [Model Context Protocol](https://modelcontextprotocol.io) specifi
 | `send_email` | Send an email immediately, with optional file attachments |
 | `reauth` | Re-run OAuth flow to refresh credentials |
 | `auth_status` | Report auth health (authenticated, email, expiry, scopes) — preflight before batching |
+
+Thread tools accept `mail.google.com` permalinks whose fragment holds a Gmail API id (16 hex digits). The newer `FMfcgz…` web ids are account-scoped and cannot be converted offline — they fail with guidance to use `search_threads` or `resolve_thread`.
 
 ### Google Drive
 
